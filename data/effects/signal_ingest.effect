@@ -1,0 +1,309 @@
+/* Phosphor signal stage, part 1: the source becomes a video signal, then a tape (optional) plays it back.
+ *
+ * Ingest:    source (premultiplied by libobs: transparent = black) -> aspect fit (height fills; wider sources cut, narrower pillared) -> Y'IQ (NTSC) / Y'UV (PAL, PC),
+ *            resampled to samples x lines with a box prefilter over each raster cell. With tape on, each
+ *            line is read at its timebase error (wobble, top-of-field skew, jitter, head switch, tracking).
+ * Line*:     the per-line pass. LineTape/LineTapeLight add the VHS playback path; every variant then applies
+ *            the signal-side bends (CHROMAFB, channel-change snow, FREEZE against `hist`).
+ *
+ * Values are the gamma-encoded video signal (Y' 0 = black, 1 = white), as on a real cable: the CRT's gamma
+ * turns it into light at the end of the decode pass, so filtering, noise and knobs act where a TV's
+ * electronics act on them.
+ *
+ * VHS numbers (Y'IQ, line units are lines of one field):
+ *   Luma bandwidth SP ~240 TVL (~3.0 MHz), LP ~200, EP ~170: the IEC 60774-1 VHS FM luma record band
+ *   (3.4-4.4 MHz carrier) leaves ~3 MHz of usable video at SP; long-play heads are narrower.
+ *   Colour-under chroma ~35 TVL (~0.4-0.5 MHz): VHS heterodynes chroma to 629 kHz with ~+/-500 kHz sidebands.
+ *   Playback chroma passes a 1H comb (crosstalk cancel) -> vertical chroma smear across 2 lines.
+ *   Chroma delay ~2% of the line: the colour-under path lags luma (colour sits to the right).
+ *   Head switch ~6 lines before vertical sync -> the bottom 6 lines of each field.
+ */
+#include "common.effect"
+
+uniform float4x4 ViewProj;
+uniform texture2d image; /* Ingest: the source. Line*: the ingest output */
+uniform texture2d hist;  /* Line*: last frame's line-pass output (FREEZE latch) */
+
+uniform float2 size;           /* raster samples, signal lines */
+uniform float4 fit;            /* picture rect in raster uv: x0, y0, x1, y1 */
+uniform float2 fp;             /* prefilter tap spacing in raster uv (1/3 raster cell) */
+uniform float yuv;             /* 1 = Y'UV (PAL / PC), 0 = Y'IQ (NTSC) */
+uniform float interlaced;
+uniform float fc;              /* current field count (mod 4096) */
+uniform float field_rate;
+uniform float seedf;
+uniform float time;            /* seconds (mod 3600) */
+uniform float lines_per_field;
+uniform float tape_on;
+uniform float4 tb;             /* timebase, samples: wobble, jitter, head-switch shift, tracking shift */
+uniform float4 trk;            /* tracking band: centre, half width, severity, - */
+uniform float4 lpf;            /* luma sigma, halo sigma, ringing, chroma sigma (samples) */
+uniform float cdelay;          /* chroma delay, samples */
+uniform float4 tnoise;         /* luma noise, chroma noise, dropout rate, saturation */
+uniform float4 tape2;          /* head-switch noise, -, -, - */
+uniform float4 bend;           /* freeze, chromafb, snow, history valid */
+
+sampler_state lin {
+	Filter = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertInOut {
+	float4 pos : POSITION;
+	float2 uv : TEXCOORD0;
+};
+
+VertInOut VSDefault(VertInOut vert_in)
+{
+	VertInOut vert_out;
+	vert_out.pos = mul(float4(vert_in.pos.xyz, 1.0), ViewProj);
+	vert_out.uv = vert_in.uv;
+	return vert_out;
+}
+
+/* time of a row's field: continuous (time wraps at 3600 s, all frequencies below are whole cycles per hour) */
+float row_time(float fn)
+{
+	return time - (fc - fn) / field_rate;
+}
+
+/* VHS timebase error for a row, in samples (+ = picture moves right). No TBC in a consumer deck. */
+float timebase(float row)
+{
+	float fn = row_field(row, fc, interlaced);
+	float k = field_line(row, interlaced);
+	float tf = row_time(fn);
+	float2 salt = float2(pmod(fn, 4096.0), seedf);
+	/* slow capstan/drum wobble: two sines, whole field */
+	float off = tb.x * (sin(6.2831853 * 0.31 * tf + 0.9) + 0.6 * sin(6.2831853 * 1.13 * tf + 2.1));
+	/* skew / flagging at the top of the field (tape tension settles after the head switch) */
+	off += tb.x * 3.0 * exp(-k / 7.0) * (0.7 + 0.3 * sin(6.2831853 * 0.5 * tf));
+	/* line jitter: new each field, low-passed across ~4 lines */
+	off += tb.y * 2.0 * (vnoise(k * 0.25, salt) - 0.5);
+	/* head switch: the last 6 lines of the field tear sideways */
+	float hsl = k - (lines_per_field - 7.0); /* 1..6 on the last 6 lines */
+	if (hsl > 0.0)
+		off += tb.z * sqrt(hsl / 6.0) * (0.6 + 0.4 * hash13(float3(7.0, salt)));
+	/* mistracking: lines inside the noise band are displaced */
+	off += tb.w * track_band(k / lines_per_field, trk) * (hash13(float3(k, salt + 11.0)) - 0.5) * 2.0;
+	return off;
+}
+
+float4 PSIngest(VertInOut vert_in) : TARGET
+{
+	float x = floor(vert_in.uv.x * size.x);
+	float row = floor(vert_in.uv.y * size.y);
+	float off = tape_on > 0.5 ? timebase(row) : 0.0;
+	float2 ruv = float2((x + 0.5 - off) / size.x, (row + 0.5) / size.y);
+	float3 acc = float3(0.0, 0.0, 0.0);
+	for (int j = -1; j <= 1; j++) {
+		for (int i = -1; i <= 1; i++) {
+			/* taps on a 3x3 grid over the raster cell; the signal only exists on the active line, so a
+			 * timebase shift opens blanking (black) at the line's end even when the source is cropped */
+			float2 pr = ruv + float2(float(i), float(j)) * fp;
+			float2 p = (pr - fit.xy) / (fit.zw - fit.xy);
+			float inside = step(0.0, p.x) * step(p.x, 1.0) * step(0.0, p.y) * step(p.y, 1.0) *
+				       step(0.0, pr.x) * step(pr.x, 1.0);
+			float4 c = image.SampleLevel(lin, p, 0.0);
+			/* libobs hands a filter premultiplied colour (OBS composites premultiplied throughout), so
+			 * transparency is already black here: multiplying by alpha again would square it */
+			acc += saturate(c.rgb) * inside;
+		}
+	}
+	acc *= 1.0 / 9.0;
+	return float4(yuv > 0.5 ? rgb_to_yuv(acc) : rgb_to_yiq(acc), 1.0);
+}
+
+/* ---- the line pass ------------------------------------------------------------------------------------ */
+
+float3 load_sig(float x, float row)
+{
+	return image.Load(int3(int(clamp(x, 0.0, size.x - 1.0)), int(clamp(row, 0.0, size.y - 1.0)), 0)).xyz;
+}
+
+/* VHS playback of one sample. NL / NC: luma / chroma half tap counts; cstep: chroma tap spacing. */
+float3 tape_play(float x, float row, int NL, int NC, float cstep)
+{
+	float fn = row_field(row, fc, interlaced);
+	float k = field_line(row, interlaced);
+	float2 salt = float2(pmod(fn, 4096.0), seedf);
+	float fstep = interlaced > 0.5 ? 2.0 : 1.0;
+	float rowp = row - fstep >= 0.0 ? row - fstep : row;
+
+	/* luma: FM playback low-pass, then the detail enhancer's halo (overshoot both sides of an edge) */
+	float sn = 0.0, wn = 0.0, sw = 0.0, ww = 0.0;
+	float in_a = -0.5 / (lpf.x * lpf.x), in_b = -0.5 / (lpf.y * lpf.y);
+	for (int i = -NL; i <= NL; i++) {
+		float d = float(i);
+		float y = load_sig(x + d, row).x;
+		float a = exp(d * d * in_a);
+		float b = exp(d * d * in_b);
+		sn += a * y;
+		wn += a;
+		sw += b * y;
+		ww += b;
+	}
+	float yl = sn / wn;
+	float y = yl + lpf.z * (yl - sw / ww);
+
+	/* chroma: colour-under low-pass, delayed, averaged with the previous line of the field (1H comb) */
+	float2 c = float2(0.0, 0.0);
+	float wc = 0.0;
+	float in_c = -0.5 / (lpf.w * lpf.w);
+	float v0 = (row + 0.5) / size.y, v1 = (rowp + 0.5) / size.y;
+	for (int jj = -NC; jj <= NC; jj++) {
+		float d = float(jj) * cstep;
+		float w = exp(d * d * in_c);
+		float u = (x + 0.5 - cdelay + d) / size.x;
+		c += w * (image.SampleLevel(lin, float2(u, v0), 0.0).yz + image.SampleLevel(lin, float2(u, v1), 0.0).yz);
+		wc += 2.0 * w;
+	}
+	c = c / wc * tnoise.w;
+
+	/* luma noise: FM noise is band-limited, so it streaks along the line; plus a little per-line level */
+	float yn = (vnoise(x * 0.45, salt + float2(0.0, k * 3.1)) - 0.5) * 0.16 + (hash13(float3(k, salt + 5.0)) - 0.5) * 0.03;
+	y += yn * tnoise.x;
+	/* chroma noise: coloured streaks tens of samples long */
+	float2 cn = float2(vnoise(x / 22.0, salt + float2(1.7, k * 1.3)), vnoise(x / 17.0, salt + float2(4.1, k * 2.9))) - 0.5;
+	c += cn * 0.22 * tnoise.y;
+
+	/* head-switch band: torn lines carry noise and a level jump */
+	float hsl = k - (lines_per_field - 7.0); /* 1..6 on the last 6 lines */
+	if (hsl > 0.0) {
+		float h = tape2.x * saturate(hsl / 3.0);
+		y += h * ((hash13(float3(x * 0.7, k, salt.x)) - 0.5) * 0.35 + 0.04);
+		c *= 1.0 - 0.6 * h;
+	}
+
+	/* tracking band: white noise streaks and lost colour */
+	float tb_ = track_band(k / lines_per_field, trk);
+	if (tb_ > 0.0) {
+		/* sparse streaks: a few per line at the band's core, thinning toward its edges */
+		float len = 3.0 + 18.0 * hash13(float3(k, salt + 2.0));
+		float s = step(1.0 - 0.22 * tb_ * tb_, hash13(float3(floor(x / len), k, salt.x + 9.0)));
+		y = lerp(y, 0.8 + 0.2 * hash13(float3(x, k, salt.x)), s * (0.6 + 0.4 * tb_));
+		y += (hash13(float3(x, k + 0.5, salt.x)) - 0.5) * 0.18 * tb_;
+		c *= 1.0 - 0.6 * tb_;
+	}
+
+	/* dropouts: short streaks that recur in place for ~6 fields and fade in / out */
+	float slot = floor(fn / 6.0);
+	float env = sin(3.1415927 * pmod(fn, 6.0) / 5.0); /* 0 on the slot's first and last field */
+	float2 dsalt = float2(slot, seedf + 21.0);
+	if (hash13(float3(k, dsalt)) < tnoise.z) {
+		float x0 = hash13(float3(k + 0.3, dsalt)) * size.x;
+		float len = 4.0 + 60.0 * hash13(float3(k + 0.6, dsalt));
+		float t = (x - x0) / len;
+		if (t >= 0.0 && t <= 1.0) {
+			float white = step(0.3, hash13(float3(k + 0.9, dsalt)));
+			float a = env * (1.0 - t * 0.6);
+			y = lerp(y, lerp(0.02, 0.95, white), a);
+			c *= 1.0 - a;
+		}
+	}
+	return float3(y, c);
+}
+
+/* signal-side bends + channel-change snow, then FREEZE against last frame */
+float4 line_finish(float x, float row, float3 s)
+{
+	float fn = row_field(row, fc, interlaced);
+	float k = field_line(row, interlaced);
+	float2 salt = float2(pmod(fn, 4096.0), seedf);
+	float tf = row_time(fn);
+
+	/* CHROMAFB: chroma leaks back into luma through a phase-rotating loop -> bright rainbow bands */
+	if (bend.y > 0.0) {
+		float th = 6.2831853 * (x / size.x * 2.5 + k / lines_per_field * 1.5 + tf * 0.4) +
+			   1.8 * sin(6.2831853 * (k / lines_per_field * 3.0 + tf * 0.23));
+		float m = length(s.yz);
+		float2 rb = float2(cos(th), sin(th));
+		s.x += bend.y * (2.2 * dot(s.yz, rb) + (m * 2.0 + 0.08) * (0.5 + 0.5 * sin(th)));
+		float cs = cos(th * bend.y), sn = sin(th * bend.y);
+		s.yz = float2(s.y * cs - s.z * sn, s.y * sn + s.z * cs) + bend.y * 0.18 * rb * (0.3 + s.x);
+	}
+
+	/* snow: channel change (no carrier) -> noise replaces the picture, the colour killer drops colour */
+	if (bend.z > 0.0) {
+		float n = (hash13(float3(x, k, salt.x)) + hash13(float3(x + 0.5, k, salt.x + 0.3)) - 1.0) * 0.6 +
+			  0.3 * (hash13(float3(floor(x * 0.5), k + 0.25, salt.x)) - 0.5);
+		s.x = lerp(s.x, 0.42 + n, bend.z);
+		s.yz *= 1.0 - bend.z;
+	}
+
+	/* FREEZE: bands of lines latch (read last frame's band top line) and repeat down the screen */
+	if (bend.x > 0.0 && bend.w > 0.5) {
+		float blen = 6.0;
+		float bi = floor(k / blen);
+		float bslot = floor(time * 2.5 + hash13(float3(bi, 3.0, seedf)) * 7.0);
+		if (hash13(float3(bi, bslot, seedf + 1.0)) < bend.x * 0.7) {
+			float fstep = interlaced > 0.5 ? 2.0 : 1.0;
+			float top = row - (k - bi * blen) * fstep;
+			s = hist.Load(int3(int(x), int(max(top, 0.0)), 0)).xyz;
+		}
+	}
+	return float4(s, 1.0);
+}
+
+float4 line_tape_ps(float2 uv, int NL, int NC, float cstep)
+{
+	float x = floor(uv.x * size.x);
+	float row = floor(uv.y * size.y);
+	return line_finish(x, row, tape_play(x, row, NL, NC, cstep));
+}
+
+float4 PSLine(VertInOut vert_in) : TARGET
+{
+	float x = floor(vert_in.uv.x * size.x);
+	float row = floor(vert_in.uv.y * size.y);
+	return line_finish(x, row, load_sig(x, row));
+}
+
+/* Full: luma +/-6 taps, chroma +/-6 at lpf.w/2 spacing (covers 3 sigma; linear sampling between).
+ * Light: half the taps. */
+float4 PSLineTape(VertInOut vert_in) : TARGET
+{
+	return line_tape_ps(vert_in.uv, 6, 6, lpf.w * 0.5);
+}
+
+float4 PSLineTapeLight(VertInOut vert_in) : TARGET
+{
+	return line_tape_ps(vert_in.uv, 3, 3, lpf.w);
+}
+
+technique Ingest
+{
+	pass
+	{
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader = PSIngest(vert_in);
+	}
+}
+
+technique Line
+{
+	pass
+	{
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader = PSLine(vert_in);
+	}
+}
+
+technique LineTape
+{
+	pass
+	{
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader = PSLineTape(vert_in);
+	}
+}
+
+technique LineTapeLight
+{
+	pass
+	{
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader = PSLineTapeLight(vert_in);
+	}
+}

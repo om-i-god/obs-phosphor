@@ -1,0 +1,105 @@
+/* Phosphor — screen stage, pass 2: halation pyramid (dual-filter down/up) from the persisted raster.
+ * Down halves the size with a 5-tap dual filter. Up doubles it with the 8-tap dual filter and blends in the
+ * level below at that size, so the glow is a sum of scales (tight core plus a long tail, as light scattered
+ * in a thick faceplate). The first Up (from the deepest level) also averages the whole deepest level into
+ * alpha: the uniform veil for "diffusion". Later Ups carry alpha through. */
+uniform float4x4 ViewProj;
+uniform texture2d image;  /* level being filtered */
+uniform texture2d below;  /* Up: the down level at the target size */
+uniform float2 texel;     /* 1 / size of image */
+uniform float keep_below; /* Up: weight of the sharper level */
+
+sampler_state lin {
+	Filter = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertInOut {
+	float4 pos : POSITION;
+	float2 uv : TEXCOORD0;
+};
+
+VertInOut VSDefault(VertInOut vert_in)
+{
+	VertInOut vert_out;
+	vert_out.pos = mul(float4(vert_in.pos.xyz, 1.0), ViewProj);
+	vert_out.uv = vert_in.uv;
+	return vert_out;
+}
+
+float4 PSDown(VertInOut vert_in) : TARGET
+{
+	float2 uv = vert_in.uv;
+	float2 h = texel; /* source texels: the target pixel covers 2x2 of them */
+	float3 s = image.Sample(lin, uv).rgb * 4.0;
+	s += image.Sample(lin, uv + float2(-h.x, -h.y)).rgb;
+	s += image.Sample(lin, uv + float2(h.x, -h.y)).rgb;
+	s += image.Sample(lin, uv + float2(-h.x, h.y)).rgb;
+	s += image.Sample(lin, uv + float2(h.x, h.y)).rgb;
+	return float4(s * 0.125, 1.0);
+}
+
+float4 up8(float2 uv)
+{
+	float2 h = texel * 0.5;
+	float4 s = image.Sample(lin, uv + float2(-h.x * 2.0, 0.0));
+	s += image.Sample(lin, uv + float2(h.x * 2.0, 0.0));
+	s += image.Sample(lin, uv + float2(0.0, -h.y * 2.0));
+	s += image.Sample(lin, uv + float2(0.0, h.y * 2.0));
+	s += image.Sample(lin, uv + float2(-h.x, -h.y)) * 2.0;
+	s += image.Sample(lin, uv + float2(h.x, -h.y)) * 2.0;
+	s += image.Sample(lin, uv + float2(-h.x, h.y)) * 2.0;
+	s += image.Sample(lin, uv + float2(h.x, h.y)) * 2.0;
+	return s / 12.0;
+}
+
+float4 PSUp(VertInOut vert_in) : TARGET
+{
+	float4 u = up8(vert_in.uv);
+	float3 b = below.Sample(lin, vert_in.uv).rgb;
+	return float4(lerp(u.rgb, b, keep_below), u.a);
+}
+
+float4 PSUpVeil(VertInOut vert_in) : TARGET
+{
+	float4 u = up8(vert_in.uv);
+	float3 b = below.Sample(lin, vert_in.uv).rgb;
+	/* 4x4 bilinear taps over the (tiny) deepest level = its mean */
+	float v = 0.0;
+	for (int j = 0; j < 4; j++) {
+		for (int i = 0; i < 4; i++) {
+			/* SampleLevel: inside a loop gradients are undefined (D3D warns, some drivers unroll badly) */
+			float3 t = image.SampleLevel(lin, float2((float(i) + 0.5) * 0.25, (float(j) + 0.5) * 0.25), 0.0).rgb;
+			v += dot(t, float3(0.2126, 0.7152, 0.0722));
+		}
+	}
+	return float4(lerp(u.rgb, b, keep_below), v / 16.0);
+}
+
+technique Down
+{
+	pass
+	{
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader = PSDown(vert_in);
+	}
+}
+
+technique Up
+{
+	pass
+	{
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader = PSUp(vert_in);
+	}
+}
+
+technique UpVeil
+{
+	pass
+	{
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader = PSUpVeil(vert_in);
+	}
+}

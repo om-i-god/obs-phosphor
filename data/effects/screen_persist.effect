@@ -1,0 +1,86 @@
+/* Phosphor — screen stage, pass 1: phosphor persistence + interlaced fields + static convergence, at raster size.
+ *
+ * Perceptual model (spec, "calls made after the builder check"): the history is what the eye last saw.
+ *   progressive: out = max(new, hist * keep) per channel (keep = ph_persist_keep, frame-rate independent)
+ *   interlaced:  lines of the current field take new (x fgain), the other field's lines are
+ *                mix(new, hist * hold, imix) with imix = ph_interlace_mix(dt, field_rate) * 0.5, then the
+ *                persistence max. At 60 Hz the other field half-holds the previous field (combing on
+ *                motion, slight twitter on fine detail); at 30 fps or less imix is 0 and both fields are lit.
+ *                hold = mix(1, keep, 0.25) and fgain = (1 + imix) / (1 + imix * hold) keep the static mean
+ *                exactly where it was (the twitter alternates around the true level, never darkens).
+ * Convergence: R and B land at their own offsets (static conv_h/conv_v plus conv_corner * r^2 radially),
+ * applied here in raster space so the full-resolution pass fetches one colour per tap. */
+#include "common.effect"
+
+uniform float4x4 ViewProj;
+uniform texture2d image;   /* new raster, linear */
+uniform texture2d hist;    /* previous output of this pass */
+uniform float3 keep;
+uniform float3 hold;
+uniform float3 fgain;
+uniform float imix;        /* 0 = both fields new (progressive, or <= 30 fps) */
+uniform float interlaced;
+uniform float parity;      /* raster lines with (line & 1) == parity belong to the current field */
+uniform float has_hist;
+uniform float2 rsize;      /* samples, lines */
+uniform float2 conv;       /* R offset in raster samples (x) and lines (y); B gets the opposite */
+uniform float conv_corner; /* radial R/B separation at the corners, raster samples */
+uniform float aspect;
+
+sampler_state lin {
+	Filter = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+sampler_state pnt {
+	Filter = Point;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertInOut {
+	float4 pos : POSITION;
+	float2 uv : TEXCOORD0;
+};
+
+VertInOut VSDefault(VertInOut vert_in)
+{
+	VertInOut vert_out;
+	vert_out.pos = mul(float4(vert_in.pos.xyz, 1.0), ViewProj);
+	vert_out.uv = vert_in.uv;
+	return vert_out;
+}
+
+float4 PSPersist(VertInOut vert_in) : TARGET
+{
+	float2 uv = vert_in.uv;
+	float2 c = uv * 2.0 - 1.0;
+	float r2 = (c.x * c.x * aspect * aspect + c.y * c.y) / (aspect * aspect + 1.0);
+	/* R offset in raster samples/lines: static + radial (outward for R, inward for B) */
+	float2 off = conv + conv_corner * r2 * c * float2(1.0, 1.0 / aspect);
+	float2 duv = off / rsize;
+	float3 n;
+	n.r = image.Sample(lin, uv + duv).r;
+	n.g = image.Sample(lin, uv).g;
+	n.b = image.Sample(lin, uv - duv).b;
+	n = max(n, float3(0.0, 0.0, 0.0));
+
+	float3 h = hist.Sample(pnt, uv).rgb * has_hist;
+	float row = floor(uv.y * rsize.y);
+	float other = interlaced * abs(fmod(row, 2.0) - parity); /* 1 on the other field's lines */
+	float3 cur = n * lerp(float3(1.0, 1.0, 1.0), fgain, interlaced * has_hist);
+	float3 oth = lerp(n, h * hold, imix * has_hist);
+	float3 o = lerp(cur, oth, other);
+	o = max(o, h * keep);
+	return float4(o, 1.0);
+}
+
+technique Draw
+{
+	pass
+	{
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader = PSPersist(vert_in);
+	}
+}
