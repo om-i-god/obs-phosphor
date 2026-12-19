@@ -1,0 +1,240 @@
+/* Phosphor signal stage, part 3: the TV's decoder, front-panel knobs and the CRT's gamma.
+ *
+ * Separate*: composite -> (Y', C). C is the chroma band picked out around fsc by a band-pass (a Gaussian-
+ *            windowed fsc cosine, ~+/-1.3 MHz) applied to
+ *              NOTCH : the line itself        -> Y' = s - C is a notch filter: luma loses ~fsc detail,
+ *                                                fine luma near fsc demodulates as rainbow cross-colour.
+ *              COMB2 : (s(n) - s(n-1)) / 2    -> 1H comb (NTSC lines of a field are 180 deg apart; PAL uses a
+ *                                                2H delay, 2 x 270 = 180 deg). Full-band luma; hanging dots
+ *                                                on vertical colour edges.
+ *              COMB3 : (2s(n) - s(n-1) - s(n+1)) / 4
+ * Demod*:    C x 2cos / 2sin of the regenerated subcarrier, low-passed (consumer NTSC sets decode both axes
+ *            at ~0.6 MHz, PAL sets ~1.0 MHz), PAL with V un-switch and the delay-line (PAL-D) average.
+ * DecodeYC*: S-Video (chroma band-limited, no crosstalk) and RGB (untouched) take Y'IQ straight from the line
+ *            pass.
+ * Every variant then applies the knobs where a set applies them (after decode): sharpness = luma peaking,
+ * tint = I/Q rotation, color = saturation, picture = gain, brightness = black level; plus the BURST and
+ * INVERT bends and mono, then R'G'B' -> linear light through the tube's gamma.
+ */
+#include "common.effect"
+
+uniform float4x4 ViewProj;
+uniform texture2d image; /* Separate: composite. Demod: (Y', C). DecodeYC: line-pass Y'IQ */
+
+uniform float2 size;     /* signal samples x lines (the target may be 2x taller: line doubling) */
+uniform float interlaced;
+uniform float fc;
+uniform float pal;
+uniform float yuv;
+uniform float comb;      /* 0 notch, 2 = 2-line, 3 = 3-line */
+uniform float comb_rows; /* raster rows between the lines a comb adds */
+uniform float bp_inv;    /* band-pass window: -0.5 / sigma^2 */
+uniform float c_inv;     /* chroma low-pass: -0.5 / sigma^2 (very negative = no filter) */
+uniform float pk_inv;    /* peaking blur: -0.5 / sigma^2 */
+uniform float pal_g;     /* PAL-D delay-line gain match (1 = perfect, < 1 leaves Hanover bars) */
+uniform float pal_rows;  /* rows to the previous line of the field */
+uniform float sharp;     /* peaking gain: -1 soft ... 0 neutral ... 2 strong */
+uniform float2 hue;      /* cos, sin of tint + BURST hue swing */
+uniform float sat;       /* color x BURST x mono */
+uniform float gain;      /* picture */
+uniform float bright;    /* black level */
+uniform float inv_thr;   /* INVERT: luma above this folds back (>= 1 = off) */
+
+struct VertInOut {
+	float4 pos : POSITION;
+	float2 uv : TEXCOORD0;
+};
+
+VertInOut VSDefault(VertInOut vert_in)
+{
+	VertInOut vert_out;
+	vert_out.pos = mul(float4(vert_in.pos.xyz, 1.0), ViewProj);
+	vert_out.uv = vert_in.uv;
+	return vert_out;
+}
+
+float4 load(float x, float row)
+{
+	return image.Load(int3(int(clamp(x, 0.0, size.x - 1.0)), int(clamp(row, 0.0, size.y - 1.0)), 0));
+}
+
+/* ---- Y/C separation ------------------------------------------------------------------------------------ */
+
+float4 separate_ps(float2 uv, int NB, float use_comb)
+{
+	float x = floor(uv.x * size.x);
+	float row = floor(uv.y * size.y);
+	float rp = row - comb_rows, rn = row + comb_rows;
+	/* at the picture edge a comb has no neighbour: fall back to the line itself (that line acts as a notch) */
+	float hp = rp >= 0.0 ? 1.0 : 0.0, hn = rn <= size.y - 1.0 ? 1.0 : 0.0;
+	float mode = use_comb;
+	if (mode >= 3.0 && (hp < 0.5 || hn < 0.5))
+		mode = hp > 0.5 ? 2.0 : 0.0;
+	else if (mode >= 2.0 && hp < 0.5)
+		mode = 0.0;
+	/* acc: window x fsc cosine; accw: window alone; dcs: the band-pass's own DC response (sum w.sgn) */
+	float acc = 0.0, wsum = 0.0, accw = 0.0, dcs = 0.0;
+	for (int i = -NB; i <= NB; i++) {
+		/* only even taps: the fsc cosine is 0 on odd ones at 4 x fsc */
+		float d = 2.0 * float(i);
+		float w = exp(d * d * bp_inv);
+		float sgn = fmod(abs(float(i)), 2.0) > 0.5 ? -1.0 : 1.0;
+		float s0 = load(x + d, row).x;
+		float dd = s0;
+		if (mode >= 3.0)
+			dd = (2.0 * s0 - load(x + d, rp).x - load(x + d, rn).x) * 0.25;
+		else if (mode >= 2.0)
+			dd = (s0 - load(x + d, rp).x) * 0.5;
+		acc += w * sgn * dd;
+		accw += w * dd;
+		wsum += w;
+		dcs += w * sgn;
+	}
+	/* a truncated Gaussian-windowed cosine passes a little DC: subtract that much of the plain window
+	 * (a low-pass with unit DC gain) so flat luma never leaks into chroma; the cost at fsc is (dcs/wsum)^2 */
+	float c = (acc - (dcs / wsum) * accw) / wsum;
+	float s = load(x, row).x;
+	return float4(s - c, c, 0.0, 1.0);
+}
+
+/* ---- knobs + tube --------------------------------------------------------------------------------------- */
+
+float4 finish(float y, float2 c, float yblur)
+{
+	y += sharp * (y - yblur);
+	/* INVERT: over-driven amp folds luma back down at inv_thr, and back up again off the black rail */
+	if (y > inv_thr)
+		y = abs(2.0 * inv_thr - y);
+	c = float2(c.x * hue.x - c.y * hue.y, c.x * hue.y + c.y * hue.x) * sat;
+	float3 rgb = yuv > 0.5 ? yuv_to_rgb(float3(y, c)) : yiq_to_rgb(float3(y, c));
+	rgb = rgb * gain + bright;
+	return float4(video_to_linear(rgb), 1.0);
+}
+
+/* ---- composite demodulation ---------------------------------------------------------------------------- */
+
+/* demodulate one line's chroma at x; .z = luma blur for peaking (only on the centre line) */
+float3 demod_line(float x, float row, int N)
+{
+	float lph = line_phase(row, fc, interlaced, pal);
+	float2 acc = float2(0.0, 0.0);
+	float wsum = 0.0, yb = 0.0, wb = 0.0;
+	for (int i = -N; i <= N; i++) {
+		float d = float(i);
+		float xi = x + d;
+		float4 t = load(xi, row);
+		float w = exp(d * d * c_inv);
+		float ph = 6.2831853 * (0.25 * xi + lph);
+		acc += w * t.y * 2.0 * (pal > 0.5 ? float2(sin(ph), cos(ph)) : float2(cos(ph), sin(ph)));
+		wsum += w;
+		float b = exp(d * d * pk_inv);
+		yb += b * t.x;
+		wb += b;
+	}
+	acc /= wsum;
+	if (pal > 0.5)
+		acc.y *= pal_vsign(row, fc, interlaced);
+	return float3(acc, yb / wb);
+}
+
+float4 demod_ps(float2 uv, int N)
+{
+	float x = floor(uv.x * size.x);
+	float row = floor(uv.y * size.y);
+	float3 d = demod_line(x, row, N);
+	float2 c = d.xy;
+	if (pal > 0.5) {
+		/* PAL-D: average U/V with the previous line of the field; opposite V-switch cancels phase errors
+		 * into a saturation loss. A gain mismatch in the delay line leaves Hanover bars. */
+		float rp = row - pal_rows;
+		if (rp >= 0.0) {
+			float2 cp = demod_line(x, rp, N).xy;
+			c = (c + pal_g * cp) / (1.0 + pal_g);
+		}
+	}
+	return finish(load(x, row).x, c, d.z);
+}
+
+/* ---- S-Video / RGB --------------------------------------------------------------------------------------- */
+
+float4 yc_ps(float2 uv, int N)
+{
+	float x = floor(uv.x * size.x);
+	float row = floor(uv.y * size.y);
+	float2 c = float2(0.0, 0.0);
+	float wsum = 0.0, yb = 0.0, wb = 0.0;
+	for (int i = -N; i <= N; i++) {
+		float d = float(i);
+		float4 t = load(x + d, row);
+		float w = exp(d * d * c_inv);
+		c += w * t.yz;
+		wsum += w;
+		float b = exp(d * d * pk_inv);
+		yb += b * t.x;
+		wb += b;
+	}
+	return finish(load(x, row).x, c / wsum, yb / wb);
+}
+
+/* Full: band-pass 13 taps (+/-6 samples), demod +/-9, Y/C +/-6. Light: half the taps, and a 2-line comb
+ * in place of the 3-line one. */
+float4 PSSeparate(VertInOut vert_in) : TARGET { return separate_ps(vert_in.uv, 3, comb); }
+float4 PSSeparateLight(VertInOut vert_in) : TARGET { return separate_ps(vert_in.uv, 2, min(comb, 2.0)); }
+float4 PSDemod(VertInOut vert_in) : TARGET { return demod_ps(vert_in.uv, 9); }
+float4 PSDemodLight(VertInOut vert_in) : TARGET { return demod_ps(vert_in.uv, 5); }
+float4 PSDecodeYC(VertInOut vert_in) : TARGET { return yc_ps(vert_in.uv, 6); }
+float4 PSDecodeYCLight(VertInOut vert_in) : TARGET { return yc_ps(vert_in.uv, 3); }
+
+technique Separate
+{
+	pass
+	{
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader = PSSeparate(vert_in);
+	}
+}
+
+technique SeparateLight
+{
+	pass
+	{
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader = PSSeparateLight(vert_in);
+	}
+}
+
+technique Demod
+{
+	pass
+	{
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader = PSDemod(vert_in);
+	}
+}
+
+technique DemodLight
+{
+	pass
+	{
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader = PSDemodLight(vert_in);
+	}
+}
+
+technique DecodeYC
+{
+	pass
+	{
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader = PSDecodeYC(vert_in);
+	}
+}
+
+technique DecodeYCLight
+{
+	pass
+	{
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader = PSDecodeYCLight(vert_in);
+	}
+}

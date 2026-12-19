@@ -1,0 +1,579 @@
+/* Phosphor — screen stage, pass 3 (the only full-resolution pass): the tube.
+ *
+ * Per output pixel: glass geometry (curvature, bezel corners) -> deflection (overscan, TV events, bends) ->
+ * the electron beam (the direct sum of per-line Gaussians whose width grows with brightness, times the
+ * filtered-over-unfiltered scanline comb) -> the shadow mask / aperture grille (analytic Fourier series, each
+ * harmonic attenuated by the pixel footprint so it fades to its average instead of aliasing), fixed to the
+ * glass, with energy compensation and a highlight roll-off that only ever scales the pattern -> glass (halation,
+ * diffusion veil, vignette, hum, purity, degauss) -> power / warm-up -> linear to sRGB.
+ * Textures: image = persisted raster (samples x lines, linear), halo = halation (rgb) + veil (a). */
+#include "common.effect"
+
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform texture2d halo;
+
+uniform float2 out_size;
+uniform float4 tube;       /* picture rect in output pixels: x0, y0, w, h */
+uniform float aspect;      /* picture aspect, 4/3 or 16/9 */
+uniform float2 rsize;      /* raster samples, lines */
+uniform float doubled;     /* 1: each pair of raster lines shows one content line */
+
+uniform float tube_type;   /* 0 flat, 1 trinitron (cylindrical), 2 spherical */
+uniform float curv;
+uniform float pin;
+uniform float overscan;
+uniform float corner_r;
+
+uniform float bmin;
+uniform float bmax;
+uniform float spot;
+
+uniform float mask_type;   /* 0 grille, 1 slot, 2 shadow, 3 none */
+uniform float mask_pitch;  /* triad pitch in output pixels */
+uniform float mask_str;
+uniform float damper;
+
+uniform float halation;
+uniform float diffusion;
+uniform float vignette;
+uniform float hum;
+uniform float hum_phase;   /* 0..1, position of the hum band */
+uniform float purity;
+
+uniform float power;
+uniform float warm;
+uniform float collapse_v;
+uniform float collapse_h;
+uniform float degauss;
+uniform float degauss_phase;
+uniform float roll;        /* picture heights, [0,1) */
+uniform float tear;
+uniform float deflect;
+uniform float time;
+
+sampler_state lin {
+	Filter = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertInOut {
+	float4 pos : POSITION;
+	float2 uv : TEXCOORD0;
+};
+
+VertInOut VSDefault(VertInOut vert_in)
+{
+	VertInOut vert_out;
+	vert_out.pos = mul(float4(vert_in.pos.xyz, 1.0), ViewProj);
+	vert_out.uv = vert_in.uv;
+	return vert_out;
+}
+
+#define TAU 6.2831853
+#define LUMA float3(0.2126, 0.7152, 0.0722)
+/* The one frequency response of everything fine the screen draws (mask harmonics, scanline harmonics and
+ * their products), per axis, in cycles per output pixel: a Gaussian prefilter of sigma 0.35 px times a fade
+ * to zero between 0.32 and 0.46 cycles/px. Separable, because a square pixel grid aliases per axis. A
+ * harmonic that cannot be resolved fades to its mean instead of aliasing. The host test's truth applies the
+ * same response to a 4x render. */
+#define SG2 0.1225
+/* The beam width knob is the spot diameter (two sigma) in line pitches of one scan pass: sigma = width / 2
+ * field lines. An interlaced field's lines are two raster lines apart (the spot is sized for the field, so
+ * the fields fill each other in); progressive 240p and 31 kHz modes keep their dark gaps. */
+uniform float beam_scale; /* 0.5 progressive / doubled, 1.0 interlaced (raster lines per field line / 2) */
+/* Mask vertical lock (slot, shadow): when scanlines are resolved, the mask's vertical period is a rational
+ * multiple of the line pitch (mask_vlines raster lines), so mask x scanline products land on line harmonics
+ * and never beat. vlock blends from free (0) to locked (1) with the beam's own gap depth. Period and phase
+ * come from the static raster, never from the event-displaced one: the mask does not move. */
+uniform float mask_vlines;
+uniform float vlock;
+/* Highlights (bloom, not clip). The pattern the screen draws (scanline comb x mask, mean 1) has peaks above
+ * its mean, and the mean is kept ("never darkens"), so in bright areas the peaks would pass white. Instead:
+ * the pattern's peak may reach lim = 1 + hr * smoothstep(KNEE, 1, b) times white (b = the beam's light, hr =
+ * what the pattern can use of HEADROOM - 1), the comb and then the mask are flattened just enough to stay
+ * under it (the beam and the dots bloom), and the light is divided by lim so the peak lands on white. All of
+ * it is computed from smooth quantities (b and analytic peak bounds), never from the pattern itself: the
+ * pattern is only ever scaled, so no new harmonics appear, unlike a per-pixel tone curve. A picture without
+ * a pattern (hr = 0) is untouched; a white field under a strong mask comes out at 1 / HEADROOM with the mask
+ * still faintly on it. The scanline comb is not charged to HEADROOM: its depth in highlights is already the
+ * beam's own bloom (bright lines fatten to beam_max), so it keeps it and HEADROOM bounds only the mask on top
+ * (hr <= (1 + mp0) HEADROOM - 1). Resolved 240p / 31 kHz lines stay visible through white with their centres
+ * on white, as on a real tube; unresolved (interlaced) lines have mp0 ~ 0 and nothing changes for them. */
+#define HEADROOM 1.2
+#define KNEE 0.25
+/* Host-test truth render (1 otherwise): ref_scale = how much coarser the output is that the highlight
+ * compensation is evaluated for (the truth is drawn at s x the canvas and must flatten exactly as the canvas
+ * does); out_gain scales the light before the final limit so the resolved peaks fit the 8-bit readback. */
+uniform float ref_scale;
+uniform float out_gain;
+/* OBS's output scale: how many canvas pixels make one pixel of the final output (base / output height, >= 1).
+ * Every frequency the screen filters (the beam comb, the mask, the damper wires) is measured in final output
+ * pixels, so H band-limits the pattern for the output it lands on and OBS's downscale folds nothing. */
+uniform float out_scale;
+
+float hresp(float f)
+{
+	f = abs(f);
+	return exp(-19.7392088 * f * f * SG2) * (1.0 - smoothstep(0.32, 0.46, f));
+}
+
+float gau1(float f)
+{
+	return exp(-19.7392088 * f * f * SG2);
+}
+
+float fade1(float f)
+{
+	return 1.0 - smoothstep(0.32, 0.46, abs(f));
+}
+
+/* one raster line at horizontal position u (spot: two taps either side), zero outside the raster */
+float3 fetch_line(float u, float l, float sdx)
+{
+	float row = doubled > 0.5 ? (floor(l * 0.5) * 2.0 + 1.0) : (l + 0.5);
+	float ok = step(0.0, l) * step(l, rsize.y - 1.0);
+	float v = row / rsize.y;
+	float3 c = image.Sample(lin, float2(u - sdx, v)).rgb + image.Sample(lin, float2(u + sdx, v)).rgb;
+	return c * (0.5 * ok);
+}
+
+/* beam sigma (raster lines) of a line of colour c: bright lines fatten */
+float line_sigma(float3 c)
+{
+	float lum = saturate(dot(c, LUMA));
+	return max(lerp(bmin, bmax, pow(lum, 0.6)) * beam_scale, 0.02);
+}
+
+/* weight of a line at distance d (lines), variance v (lines^2): a unit-area Gaussian minus its value at the
+ * window edge (R2 = edge distance squared), so a line fades out of the window instead of dropping out; scaled
+ * by exp(-xm) (xm = the largest exponent in the window) so it can never underflow to 0 / 0 */
+float line_w(float d, float v, float R2, float xm)
+{
+	float iv = 0.5 / v;
+	return (exp(-d * d * iv - xm) - exp(-R2 * iv - xm)) / sqrt(v);
+}
+
+/* The beam. Physically the light at y is the direct sum of the lines, each a Gaussian of its own sigma (bright
+ * lines are fatter): N(y) = sum_l c_l g(y - l; s_l). A uniform run of lines is the comb
+ * M(y) = sum_l g(y - l; s) = 1 + sum_k 2 exp(-2 pi^2 k^2 s^2) cos(2 pi k phi), and only in that Fourier form
+ * can the comb and its products with the mask be filtered by H exactly. So the beam is drawn as
+ *     (N / D) x H[M ...],   D(y) = sum_l g(y - l; s_e)
+ * with s_e the local sigma (the sigmas of the lines that put light here, weighted by that light). N / D is
+ * returned: the lines' colours interpolated by their own beams, non-negative, exactly c on a flat field
+ * (N = c D), so a flat field is c x the filtered comb as before. Where the lines are resolved H[M] = D and the
+ * result is N itself, the physical sum: a black line next to a white one gets the white one's tail and
+ * nothing else. The output's Gaussian prefilter (SG2) is in N and D exactly, as wider sigmas.
+ * Full: the 4 nearest lines (window +-2); Light: the 3 nearest (window +-1.5).
+ * ak.xyz = the comb's harmonics a1..a3 for s_e (unfiltered). */
+float3 beam_lines(float u, float y, float sdx, float fy, bool full, out float3 ak)
+{
+	float yl = y - 0.5;
+	float l0 = floor(yl);
+	float t = yl - l0;
+	float wd2 = SG2 * fy * fy; /* the pixel prefilter, in lines^2 */
+	float R2 = full ? 4.0 : 2.25;
+	float3 c0 = fetch_line(u, l0, sdx);
+	float3 c1 = fetch_line(u, l0 + 1.0, sdx);
+	float s0 = line_sigma(c0), s1 = line_sigma(c1);
+	float v0 = s0 * s0 + wd2, v1 = s1 * s1 + wd2;
+	float d0 = t, d1 = 1.0 - t, dm = 1.0 + t, dp = 2.0 - t;
+	float3 cm, cp = float3(0.0, 0.0, 0.0);
+	float vp = v1;
+	if (full) {
+		cm = fetch_line(u, l0 - 1.0, sdx);
+		cp = fetch_line(u, l0 + 2.0, sdx);
+		float sp = line_sigma(cp);
+		vp = sp * sp + wd2;
+	} else {
+		/* the third line: the nearer of the two outer ones; it changes sides at t = 0.5, where its
+		 * distance is the window edge (1.5) and its weight is zero */
+		cm = fetch_line(u, t < 0.5 ? l0 - 1.0 : l0 + 2.0, sdx);
+		dm = t < 0.5 ? dm : dp;
+	}
+	float sm = line_sigma(cm);
+	float vm = sm * sm + wd2;
+	float xm = max(max(-d0 * d0 * 0.5 / v0, -d1 * d1 * 0.5 / v1), -dm * dm * 0.5 / vm);
+	if (full)
+		xm = max(xm, -dp * dp * 0.5 / vp);
+	float w0 = line_w(d0, v0, R2, xm), w1 = line_w(d1, v1, R2, xm), wm = line_w(dm, vm, R2, xm);
+	float wp = full ? line_w(dp, vp, R2, xm) : 0.0;
+	float3 N = c0 * w0 + c1 * w1 + cm * wm + cp * wp;
+	float q0 = (dot(c0, LUMA) + 0.0001) * w0, q1 = (dot(c1, LUMA) + 0.0001) * w1;
+	float qm = (dot(cm, LUMA) + 0.0001) * wm, qp = (dot(cp, LUMA) + 0.0001) * wp;
+	float qs = q0 + q1 + qm + qp;
+	float ve = qs > 0.0 ? (q0 * v0 + q1 * v1 + qm * vm + qp * vp) / qs : v0;
+	float e = exp(-19.7392088 * max(ve - wd2, 0.0004));
+	float e2 = e * e;
+	ak = float3(2.0 * e, 2.0 * e2 * e2, full ? 2.0 * e2 * e2 * e2 * e2 * e : 0.0);
+	float dn = min(d0, d1);
+	float ym = -dn * dn * 0.5 / ve;
+	float D = line_w(d0, ve, R2, ym) + line_w(d1, ve, R2, ym) + line_w(dm, ve, R2, ym);
+	if (full)
+		D += line_w(dp, ve, R2, ym);
+	return N * (exp(clamp(xm - ym, -60.0, 60.0)) / max(D, 1e-20));
+}
+
+/* The mask's peak above its mean at full strength, for a stripe fundamental f1 and a vertical fundamental fv
+ * (cycles per pixel), after H: an upper bound, from the same series beam_mask draws. */
+float mask_peak(float f1, float fv, bool full)
+{
+	if (mask_type > 2.5)
+		return 0.0;
+	float h1 = hresp(f1), h2 = hresp(2.0 * f1);
+	if (mask_type > 1.5) {
+		float pd = 0.6666667 * (2.0 * h1 * hresp(fv) + hresp(2.0 * fv));
+		if (full)
+			pd += 0.3 * (h2 + 2.0 * h1 * hresp(3.0 * fv));
+		return pd;
+	}
+	float sx = full ? 1.58 * h1 + 0.82 * h2 + 0.2 * hresp(3.0 * f1) : 1.3333333 * h1 + 0.3333333 * h2;
+	if (mask_type > 0.5)
+		sx = (1.0 + sx) * (1.0 + 0.416 * hresp(fv)) - 1.0;
+	return sx;
+}
+
+/* H_y applied to M(y) * cos(A) and M(y) * sin(A), where A is an angle of frequency fa (cycles/px) and
+ * M = 1 + sum_k ak cos(k thl) is the beam comb (line frequency fy): every product term is filtered at its own
+ * frequency fa +- k fy. ck/sk = cos/sin of k thl, k = 1..3. */
+float2 ymix(float A, float fa, float fy, float3 ak, float3 ck, float3 sk)
+{
+	float cA = cos(A), sA = sin(A);
+	float h0 = hresp(fa);
+	float yc = h0 * cA, ys = h0 * sA;
+	float hp = hresp(fa + fy), hm = hresp(fa - fy);
+	yc += 0.5 * ak.x * (hp * (cA * ck.x - sA * sk.x) + hm * (cA * ck.x + sA * sk.x));
+	ys += 0.5 * ak.x * (hp * (sA * ck.x + cA * sk.x) + hm * (sA * ck.x - cA * sk.x));
+	hp = hresp(fa + 2.0 * fy);
+	hm = hresp(fa - 2.0 * fy);
+	yc += 0.5 * ak.y * (hp * (cA * ck.y - sA * sk.y) + hm * (cA * ck.y + sA * sk.y));
+	ys += 0.5 * ak.y * (hp * (sA * ck.y + cA * sk.y) + hm * (sA * ck.y - cA * sk.y));
+	hp = hresp(fa + 3.0 * fy);
+	hm = hresp(fa - 3.0 * fy);
+	yc += 0.5 * ak.z * (hp * (cA * ck.z - sA * sk.z) + hm * (cA * ck.z + sA * sk.z));
+	ys += 0.5 * ak.z * (hp * (sA * ck.z + cA * sk.z) + hm * (sA * ck.z - cA * sk.z));
+	return float2(yc, ys);
+}
+
+/* Beam and mask together. Returns J (rgb, mean 1): the light pattern that multiplies the smooth beam, = the
+ * filtered comb M_H plus kk * mask_str * H[M (m - 1)], with every term (mask harmonics, comb harmonics and
+ * their sum and difference frequencies) filtered by H at its own frequency per axis. kk = per-channel energy
+ * compensation (bloom). mx = mask x coordinate (mask pixels), fwx its footprint; u = mask vertical coordinate
+ * (mask periods), fu its frequency; fy = line frequency, thl = line phase (2 pi (y - 0.5)). */
+float3 beam_mask(float mx, float fwx, float u, float fu, float fy, float thl, float3 ak, float3 kk, bool full)
+{
+	float3 ck, sk;
+	float c1 = cos(thl), s1 = sin(thl);
+	ck.x = c1;
+	sk.x = s1;
+	ck.y = 2.0 * c1 * c1 - 1.0;
+	sk.y = 2.0 * s1 * c1;
+	ck.z = c1 * (4.0 * c1 * c1 - 3.0);
+	sk.z = s1 * (3.0 - 4.0 * s1 * s1);
+	/* the comb alone, filtered; its fundamental capped on the faded series so the light stays >= 0
+	 * (min of 1 + b1 c + b2 (2c^2 - 1) >= 0 for b1 <= 1 + b2 when b2 <= 1/3, else b1 <= sqrt(8 b2 (1 - b2))) */
+	/* b2 clamped to 1: a very thin beam on a fine output (4K, 240p, low beam_min) has comb harmonics near 2,
+	 * and the cap's sqrt(8 b2 (1 - b2)) needs b2 <= 1 (at 1 the cap is 0 and 1 + b2 cos 2thl >= 0 holds) */
+	float b2 = min(ak.y * hresp(2.0 * fy), 1.0), b3 = ak.z * hresp(3.0 * fy);
+	float capb = b2 <= 0.3333333 ? 1.0 + b2 : sqrt(8.0 * b2 * (1.0 - b2));
+	float b1 = min(ak.x * hresp(fy), capb);
+	float MH = 1.0 + b1 * ck.x + b2 * ck.y + b3 * ck.z;
+	if (mask_type > 2.5 || mask_str <= 0.0)
+		return float3(MH, MH, MH);
+
+	float P = mask_pitch;
+	float3 off = float3(0.0, 0.3333333, 0.6666667);
+	float st = max(mask_str, 0.05);
+	float f1x = fwx / P; /* stripe / triad fundamental, cycles per output pixel */
+	float3 dev;
+	if (mask_type < 1.5) {
+		/* stripes: rectangular phosphor stripes ~27% of the triad, softened edges. Base series: Full
+		 * 1 + 1.58c + 0.82c2 + 0.2c3, Light 1 + 1.33c + 0.33c2. Only the light 1 + mask_str (m - 1) must stay
+		 * >= 0: the fundamental is capped on the faded, strength-scaled series (rule as for the comb; with
+		 * the 3rd harmonic in, the full series is safe). Resolved masks are never capped. */
+		float th = mx / P;
+		float3 t1 = TAU * (th - off);
+		float3 x1 = cos(t1);
+		float3 x2 = 2.0 * x1 * x1 - 1.0;
+		float B1 = full ? 1.58 : 1.3333333, B2 = full ? 0.82 : 0.3333333;
+		float F2 = B2 * fade1(2.0 * f1x);
+		float F3 = full ? 0.2 * fade1(3.0 * f1x) : 0.0;
+		float E2 = st * F2;
+		float cap2 = E2 <= 0.3333333 ? 1.0 + E2 : sqrt(8.0 * E2 * (1.0 - E2));
+		float capE = full ? cap2 + (st * B1 - cap2) * (F3 / 0.2) : cap2;
+		float R1 = min(B1, capE / st);
+		float F1 = min(B1 * fade1(f1x), capE / st);
+		float3 X0 = F1 * gau1(f1x) * x1 + F2 * gau1(2.0 * f1x) * x2;
+		if (full)
+			X0 += F3 * gau1(3.0 * f1x) * (x1 * (4.0 * x1 * x1 - 3.0));
+		/* stripes are x only: H[M X0] = M_H X0_H */
+		dev = MH * X0;
+		if (mask_type > 0.5) {
+			/* slot: m = stripes x (1 + 0.416 S cos U - 0.351 cos 2U (+ 0.256 S cos 3U in Full)), U = 2 pi u.
+			 * S = the triad stagger, a square wave of period 2P (+1 on even triads) from its harmonics 1, 3
+			 * (5 in Full) with weight 1.07. At the stripe centres it reaches +-0.93 (G) to +-1.00 (R, B) in
+			 * Full and +-0.71 (G) to +-0.89 (R, B) in Light: a truncated series, so the stagger is partial. m - 1 = X0 + sum_j beta_j Xj(x) cos(jU), with
+			 * X_odd = S (1 + X0) and X_even = 1 + X0; each x term filtered at its own x frequency, each
+			 * M cos(jU) term by ymix. */
+			float ts = 3.14159265 * (th - 0.3333333);
+			float fs1 = 0.5 * f1x;
+			float k1 = 1.07;
+			float Sx = k1 * (hresp(fs1) * cos(ts) - 0.3333333 * hresp(3.0 * fs1) * cos(3.0 * ts));
+			if (full)
+				Sx += k1 * 0.2 * hresp(5.0 * fs1) * cos(5.0 * ts);
+			/* stripe harmonic n x stagger harmonic q, every pair, so the truncated m is exactly
+			 * (truncated stripes) x (truncated bridges) and stays >= 0: cos(n t1) cos(q ts) =
+			 * (cos(n t1 + q ts) + cos(n t1 - q ts)) / 2, x frequencies (2n +- q) fs1 */
+			float R2 = B2, R3 = full ? 0.2 : 0.0;
+			float3 SX = 0.5 * k1 * R1 * (hresp(3.0 * fs1) * cos(t1 + ts) + hresp(fs1) * cos(t1 - ts));
+			SX += 0.5 * k1 * R2 * (hresp(5.0 * fs1) * cos(2.0 * t1 + ts) + hresp(3.0 * fs1) * cos(2.0 * t1 - ts));
+			SX -= 0.5 * k1 * 0.3333333 * R1 *
+			      (hresp(5.0 * fs1) * cos(t1 + 3.0 * ts) + hresp(fs1) * cos(t1 - 3.0 * ts));
+			SX -= 0.5 * k1 * 0.3333333 * R2 *
+			      (hresp(7.0 * fs1) * cos(2.0 * t1 + 3.0 * ts) + hresp(fs1) * cos(2.0 * t1 - 3.0 * ts));
+			if (full) {
+				SX += 0.5 * k1 * R3 *
+				      (hresp(7.0 * fs1) * cos(3.0 * t1 + ts) + hresp(5.0 * fs1) * cos(3.0 * t1 - ts));
+				SX -= 0.5 * k1 * 0.3333333 * R3 *
+				      (hresp(9.0 * fs1) * cos(3.0 * t1 + 3.0 * ts) + hresp(3.0 * fs1) * cos(3.0 * t1 - 3.0 * ts));
+				SX += 0.5 * k1 * 0.2 * R1 *
+				      (hresp(7.0 * fs1) * cos(t1 + 5.0 * ts) + hresp(3.0 * fs1) * cos(t1 - 5.0 * ts));
+				SX += 0.5 * k1 * 0.2 * R2 *
+				      (hresp(9.0 * fs1) * cos(2.0 * t1 + 5.0 * ts) + hresp(fs1) * cos(2.0 * t1 - 5.0 * ts));
+				SX += 0.5 * k1 * 0.2 * R3 *
+				      (hresp(11.0 * fs1) * cos(3.0 * t1 + 5.0 * ts) + hresp(fs1) * cos(3.0 * t1 - 5.0 * ts));
+			}
+			float3 Xodd = Sx + SX;
+			float3 Xeven = 1.0 + X0;
+			float U = TAU * u;
+			float2 Y1 = ymix(U, fu, fy, ak, ck, sk);
+			float2 Y2 = ymix(2.0 * U, 2.0 * fu, fy, ak, ck, sk);
+			dev += 0.416 * Xodd * Y1.x - 0.351 * Xeven * Y2.x;
+			if (full) {
+				float2 Y3 = ymix(3.0 * U, 3.0 * fu, fy, ak, ck, sk);
+				dev += 0.256 * Xodd * Y3.x;
+			}
+		}
+	} else {
+		/* delta-triad dots: three hex sublattices, t1 = x/P - u, t2 = 2u, t3 = x/P + u (u in rows of the
+		 * lattice); the first shell cancels in luminance, the second shell (in phase for all three colours)
+		 * is the black matrix between dots. cos(X + nU) = cos X cos nU - sin X sin nU, the y parts via ymix. */
+		float X1 = TAU * mx / P;
+		float3 ph = TAU * off;
+		float hx1 = hresp(f1x);
+		float U = TAU * u;
+		float2 Y1 = ymix(U, fu, fy, ak, ck, sk);
+		float2 Y2 = ymix(2.0 * U, 2.0 * fu, fy, ak, ck, sk);
+		/* t1 - off: cos(X1 - ph - U) = cos(X1 - ph) cos U + sin(X1 - ph) sin U */
+		float3 e1 = hx1 * (cos(X1 - ph) * Y1.x + sin(X1 - ph) * Y1.y);
+		/* t2 - off: cos(2U - ph) = cos 2U cos ph + sin 2U sin ph */
+		float3 e2 = cos(ph) * Y2.x + sin(ph) * Y2.y;
+		/* t3 + off: cos(X1 + ph + U) = cos(X1 + ph) cos U - sin(X1 + ph) sin U */
+		float3 e3 = hx1 * (cos(X1 + ph) * Y1.x - sin(X1 + ph) * Y1.y);
+		dev = 0.6666667 * (e1 + e2 + e3);
+		if (full) {
+			/* second shell: 2X1 (no y), X1 + 3U, 3U - X1 */
+			float2 Y3 = ymix(3.0 * U, 3.0 * fu, fy, ak, ck, sk);
+			float hx2 = hresp(2.0 * f1x);
+			float cX = cos(X1), sX = sin(X1);
+			float shl = hx2 * cos(2.0 * X1) * MH + hx1 * (cX * Y3.x - sX * Y3.y) + hx1 * (cX * Y3.x + sX * Y3.y);
+			dev += 0.3 * shl;
+		}
+	}
+	return max(MH + kk * mask_str * dev, float3(0.0, 0.0, 0.0));
+}
+
+/* A thin horizontal shadow of total area A (pixels) and width ww (pixels) at distance d, filtered by the
+ * screen's response H: 2A * integral_0^0.46 exp(-2 pi^2 f^2 (ww^2 + 0.35^2)) fade(f) cos(2 pi f d) df
+ * (16-point midpoint rule). Zero beyond 12 px. */
+float wire_shadow(float d, float ww, float A)
+{
+	if (abs(d) > 12.0)
+		return 0.0;
+	float s = 0.0;
+	for (int i = 0; i < 16; i++) {
+		float f = (float(i) + 0.5) * (0.46 / 16.0);
+		s += exp(-19.7392088 * f * f * (ww * ww + SG2)) * (1.0 - smoothstep(0.32, 0.46, f)) * cos(TAU * f * d);
+	}
+	return 2.0 * A * s * (0.46 / 16.0);
+}
+
+float4 tube_px(float2 uv, bool full)
+{
+	float2 pix = uv * out_size;
+	float2 half_ = tube.zw * 0.5;
+	float2 p = (pix - tube.xy - half_) / half_;
+	float A2 = aspect * aspect;
+	float r2 = (p.x * p.x * A2 + p.y * p.y) / (A2 + 1.0);
+
+	/* glass surface: where the picture sits on the faceplate */
+	float2 pc = p;
+	if (tube_type > 1.5) {
+		pc = p * (1.0 + curv * 0.22 * r2);
+	} else if (tube_type > 0.5) {
+		pc.x = p.x * (1.0 + curv * 0.22 * p.x * p.x * A2 / (A2 + 1.0));
+	}
+
+	/* bezel opening: rounded rectangle on the glass, anti-aliased */
+	float2 q = abs(pc) * half_;
+	float rad = corner_r * 0.12 * tube.w;
+	float2 e = q - half_ + rad;
+	float sd = length(max(e, float2(0.0, 0.0))) + min(max(e.x, e.y), 0.0) - rad;
+	float fsd = max(abs(ddx(sd)) + abs(ddy(sd)), 1e-4);
+	float glass = saturate(0.5 - sd / fsd);
+
+	/* deflection: where the beam lands for this point of glass */
+	float2 rp = pc;
+	if (tube_type < 0.5) {
+		/* flat glass: pincushion is the deflection's, so it bends the raster, not the glass or the mask */
+		float kp = pin * 0.08;
+		rp = pc * (1.0 - kp * r2) / (1.0 - kp);
+	}
+	float ys = (rp.y * (1.0 - overscan) * 0.5 + 0.5) * rsize.y; /* line coordinate of the static raster */
+	rp += degauss * 0.018 * float2(sin(degauss_phase + rp.y * 5.0), sin(degauss_phase * 0.8 + rp.x * 4.0));
+	if (deflect > 0.0) {
+		/* time wraps at 3600 s: every rate is a whole number of cycles per hour (745, 2120, 516) so the
+		 * wobble never jumps at the wrap */
+		float sq = 1.0 - deflect * 0.35 * (0.55 + 0.45 * sin(time * (TAU * 745.0 / 3600.0)));
+		rp.y /= sq;
+		rp.x += deflect * 0.06 * sin(rp.y * 5.0 + time * (TAU * 2120.0 / 3600.0));
+		rp.x /= 1.0 + deflect * 0.12 * sin(time * (TAU * 516.0 / 3600.0) + 1.0);
+	}
+	rp.x /= max(collapse_h, 0.001);
+	rp.y /= max(collapse_v, 0.001);
+	rp *= 1.0 - overscan;
+	float2 ruv = rp * 0.5 + 0.5;
+
+	/* vertical roll: the picture wraps with the vertical blanking bar between pictures */
+	float inv = step(0.0, ruv.y) * step(ruv.y, 1.0);
+	float L = 1.08;
+	float vy = ruv.y + roll * L;
+	vy -= floor(vy / L) * L;
+	/* horizontal tear: line-dependent shear into slanted bands, wrapping with horizontal blanking */
+	float ux = ruv.x;
+	float inh = step(0.0, ux) * step(ux, 1.0);
+	if (tear > 0.0) {
+		/* whole cycles per hour (974, 900) as for DEFLECT: no jump when time wraps at 3600 s */
+		float sh = tear * (0.45 * vy + 0.16 * sin(vy * 9.0 + time * (TAU * 974.0 / 3600.0)) +
+				   0.14 * frac(vy * 3.0 - time * 0.25));
+		float Lh = 1.18;
+		ux += sh;
+		ux -= floor(ux / Lh) * Lh;
+	}
+	float hedge = saturate(min(ux, 1.0 - ux) * rsize.x + 0.5);
+	float on_raster = inv * inh * hedge * step(vy, 1.0);
+
+	/* the beam and the mask */
+	float y = vy * rsize.y;
+	float fy = min((abs(ddx(y)) + abs(ddy(y))) * out_scale, 2.0);
+	float2 mp = (pc * 0.5 + 0.5) * tube.zw; /* the mask is fixed to the glass */
+	float2 fw = max(float2(abs(ddx(mp.x)) + abs(ddy(mp.x)), abs(ddx(mp.y)) + abs(ddy(mp.y))) * out_scale,
+			float2(0.001, 0.001));
+	/* mask vertical coordinate in mask periods: free on the glass, or locked to the line pitch. The mask is on
+	 * the glass: the lock follows the static raster (ys: curvature, pincushion and overscan, no TV events),
+	 * so a picture that rolls, collapses or wobbles moves over a mask that stays where it is. */
+	float vfree = mask_type > 1.5 ? 1.7320508 * mask_pitch : 1.2 * mask_pitch;
+	float um = lerp(mp.y / vfree, (ys - 0.5) / max(mask_vlines, 0.01), vlock);
+	float fu = min((abs(ddx(um)) + abs(ddy(um))) * out_scale, 4.0);
+	float sdx = spot * 0.6 / rsize.x;
+	float3 ak;
+	float3 b = beam_lines(ux, y, sdx, fy, full, ak);
+	b *= on_raster;
+	/* a collapsing raster concentrates the same beam current into less glass */
+	b *= min(1.0 / max(collapse_v * collapse_h, 0.0001), 6.0);
+	/* highlights (see HEADROOM): peak bounds of the comb and the mask as this output shows them */
+	float fyr = fy * ref_scale;
+	float mp0 = dot(ak, float3(hresp(fyr), hresp(2.0 * fyr), hresp(3.0 * fyr)));
+	float pkd = mask_str * mask_peak(fw.x * ref_scale / mask_pitch, fu * ref_scale, full);
+	float hr = min((1.0 + mp0) * (1.0 + pkd) - 1.0, (1.0 + mp0) * HEADROOM - 1.0);
+	float3 lim = 1.0 + hr * smoothstep(KNEE, 1.0, b);
+	float bx = max(b.r, max(b.g, b.b));
+	float limx = max(lim.r, max(lim.g, lim.b));
+	float kc = saturate((limx - bx) / max(bx * mp0, 0.00001)); /* the beam blooms: the comb flattens */
+	ak *= kc;
+	float3 bm = b * (1.0 + kc * mp0);
+	float3 kk = saturate((lim - bm) / max(bm * pkd, float3(0.00001, 0.00001, 0.00001))); /* then the mask */
+	float3 J = beam_mask(mp.x, fw.x, um, fu, fy, TAU * (y - 0.5), ak, kk, full);
+	float3 col = b * J;
+	if (mask_type < 0.5 && damper > 0.5 && mask_str > 0.0) {
+		/* a physical wire (1/4000 of the picture height, shadow depth 0.6 x strength), drawn through the
+		 * screen's own frequency response (wire_shadow): the same faint line at any output size */
+		float yb = pc.y * 0.5 + 0.5;
+		float ww = tube.w / 4000.0 / fw.y;
+		float A = 0.6 * mask_str * ww * 2.5066283;
+		float d1 = (yb - 0.3333333) * tube.w / fw.y, d2 = (yb - 0.6666667) * tube.w / fw.y;
+		col *= saturate(1.0 - wire_shadow(d1, ww, A) - wire_shadow(d2, ww, A));
+	}
+
+	/* glass: halation (light scattered in the faceplate, slightly warm), veil, vignette */
+	float2 hc = float2(ux, vy);
+	float2 hcc = saturate(hc);
+	float hout = length(hc - hcc);
+	float4 h = halo.Sample(lin, hcc);
+	float hfade = exp(-hout * 10.0) * inv * inh;
+	float wu = 1.0 - saturate(warm);
+	float ha = min(halation * 0.5 * (1.0 + 2.0 * wu), 0.9);
+	/* scattered light leaves the beam's spot and lands spread out: redistributed, not added */
+	col = col * (1.0 - ha) + h.rgb * float3(1.07, 1.0, 0.88) * (ha * hfade);
+	col /= lim; /* highlights (see HEADROOM): the pattern's peak lands on white, glow included */
+	col += h.a * diffusion * 0.08 * collapse_v * collapse_h; /* veil from the lit raster area */
+	float r2c = (pc.x * pc.x * A2 + pc.y * pc.y) / (A2 + 1.0);
+	col *= 1.0 - vignette * 0.5 * pow(saturate(r2c), 1.5);
+
+	/* hum bar: a slow dark band, the mains beat */
+	float hy = pc.y * 0.5 + 0.5 - hum_phase;
+	hy -= floor(hy + 0.5);
+	col *= 1.0 - hum * 0.3 * exp(-hy * hy / 0.03);
+
+	/* purity: magnetised corners; degauss: a swirling rainbow that settles */
+	if (purity > 0.0) {
+		float2 cq = pc * 0.5 + 0.5;
+		float3 t = float3(1.0, 1.0, 1.0);
+		t += float3(0.35, -0.25, 0.3) * (1.0 - smoothstep(0.0, 0.55, length(cq - float2(0.0, 0.0))));
+		t += float3(-0.25, 0.3, -0.1) * (1.0 - smoothstep(0.0, 0.55, length(cq - float2(1.0, 0.0))));
+		t += float3(-0.2, 0.15, 0.35) * (1.0 - smoothstep(0.0, 0.55, length(cq - float2(0.0, 1.0))));
+		t += float3(0.3, 0.2, -0.3) * (1.0 - smoothstep(0.0, 0.55, length(cq - float2(1.0, 1.0))));
+		col *= lerp(float3(1.0, 1.0, 1.0), t, purity);
+	}
+	if (degauss > 0.0) {
+		float ang = degauss_phase + (pc.x * 2.3 + pc.y * 1.6) * 2.5 + length(pc) * 3.0;
+		float3 rb = 1.0 + 0.7 * cos(ang + float3(0.0, 2.0943951, 4.1887902));
+		col *= lerp(float3(1.0, 1.0, 1.0), rb, saturate(degauss) * (0.35 + 0.65 * r2c));
+	}
+
+	/* power and warm-up: the beam current comes up from the centre */
+	float wr = 1.0 - smoothstep(saturate(warm) * 1.7 - 0.6, saturate(warm) * 1.7 + 0.05, sqrt(r2c));
+	col *= power * lerp(wr, 1.0, saturate(warm)) * (0.35 + 0.65 * saturate(warm));
+
+	col = saturate(col * out_gain) * glass; /* see HEADROOM: the pattern's peaks already sit under white */
+	return float4(linear_to_srgb(col), 1.0);
+}
+
+float4 PSFull(VertInOut vert_in) : TARGET
+{
+	return tube_px(vert_in.uv, true);
+}
+
+float4 PSLight(VertInOut vert_in) : TARGET
+{
+	return tube_px(vert_in.uv, false);
+}
+
+technique Full
+{
+	pass
+	{
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader = PSFull(vert_in);
+	}
+}
+
+technique Light
+{
+	pass
+	{
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader = PSLight(vert_in);
+	}
+}

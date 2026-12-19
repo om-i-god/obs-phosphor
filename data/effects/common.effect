@@ -1,0 +1,142 @@
+/* Phosphor — shared helpers, #include'd by the stage effects. */
+
+float3 srgb_to_linear(float3 c)
+{
+	c = saturate(c);
+	return lerp(c / 12.92, pow((c + 0.055) / 1.055, float3(2.4, 2.4, 2.4)), step(0.04045, c));
+}
+
+float3 linear_to_srgb(float3 c)
+{
+	c = max(c, float3(0.0, 0.0, 0.0));
+	return lerp(c * 12.92, 1.055 * pow(max(c, float3(0.0000001, 0.0000001, 0.0000001)), float3(0.4166667, 0.4166667, 0.4166667)) - 0.055, step(0.0031308, c));
+}
+
+float3 rgb_to_yiq(float3 c)
+{
+	return float3(dot(c, float3(0.299, 0.587, 0.114)), dot(c, float3(0.596, -0.274, -0.322)), dot(c, float3(0.211, -0.523, 0.312)));
+}
+
+float3 yiq_to_rgb(float3 y)
+{
+	return float3(y.x + 0.956 * y.y + 0.621 * y.z, y.x - 0.272 * y.y - 0.647 * y.z, y.x - 1.106 * y.y + 1.703 * y.z);
+}
+
+float3 rgb_to_yuv(float3 c)
+{
+	float y = dot(c, float3(0.299, 0.587, 0.114));
+	return float3(y, 0.492 * (c.b - y), 0.877 * (c.r - y));
+}
+
+float3 yuv_to_rgb(float3 v)
+{
+	return float3(v.x + 1.140 * v.z, v.x - 0.395 * v.y - 0.581 * v.z, v.x + 2.032 * v.y);
+}
+
+float hash12(float2 p)
+{
+	float3 p3 = frac(float3(p.x, p.y, p.x) * 0.1031);
+	p3 += dot(p3, p3.yzx + 33.33);
+	return frac((p3.x + p3.y) * p3.z);
+}
+
+/* ---- signal-stage helpers (Task 4) ------------------------------------------------------------------ */
+
+float hash13(float3 p)
+{
+	float3 p3 = frac(p * 0.1031);
+	p3 += dot(p3, p3.zyx + 31.32);
+	return frac((p3.x + p3.y) * p3.z);
+}
+
+/* 1-D value noise with smoothstep interpolation: correlation length 1 in x */
+float vnoise(float x, float2 salt)
+{
+	float i = floor(x);
+	float f = frac(x);
+	f = f * f * (3.0 - 2.0 * f);
+	return lerp(hash13(float3(i, salt)), hash13(float3(i + 1.0, salt)), f);
+}
+
+/* Video R'G'B' (gamma-encoded signal) -> linear light at the tube. The sRGB EOTF stands in for the CRT's
+ * power law; unlike srgb_to_linear it keeps over-range drive (> 1) so a hot signal still blooms. */
+float3 video_to_linear(float3 c)
+{
+	c = clamp(c, float3(0.0, 0.0, 0.0), float3(2.0, 2.0, 2.0));
+	return lerp(c / 12.92, pow((c + 0.055) / 1.055, float3(2.4, 2.4, 2.4)), step(0.04045, c));
+}
+
+/* x mod n, always in [0, n): HLSL fmod truncates (fmod(-1, 8) = -1) while libobs's GLSL turns fmod into mod
+ * (= 7), so anything that can be negative (row_field is -1 on the first field's odd rows at fc = 0) uses this */
+float pmod(float x, float n)
+{
+	return x - n * floor(x / n);
+}
+
+/* Rows of an interlaced frame raster alternate fields. Each row belongs to the most recent field with its
+ * parity, so a new field replaces half the rows. fc = current field count (>= 0). */
+float row_field(float row, float fc, float interlaced)
+{
+	if (interlaced < 0.5)
+		return fc;
+	float p = fmod(row, 2.0);
+	return fc - fmod(fc - p + 2.0, 2.0);
+}
+
+float field_line(float row, float interlaced)
+{
+	return interlaced > 0.5 ? floor(row * 0.5) : row;
+}
+
+/* PAL: line count since a frame boundary, kept within 8 fields so floats stay exact (the 4-frame PAL
+ * sequence and the 25 Hz offset both repeat every 8 fields). Interlaced fields are 312.5 lines, 288p 312. */
+float pal_line(float row, float fc, float interlaced)
+{
+	float fn = pmod(row_field(row, fc, interlaced), 8.0);
+	float k = field_line(row, interlaced);
+	if (interlaced > 0.5)
+		return 625.0 * floor(fn * 0.5) + (fmod(fn, 2.0) > 0.5 ? 313.0 : 0.0) + k;
+	return 312.0 * fn + k;
+}
+
+/* PAL V-switch: +1 / -1 on alternate lines */
+float pal_vsign(float row, float fc, float interlaced)
+{
+	return fmod(pal_line(row, fc, interlaced), 2.0) > 0.5 ? -1.0 : 1.0;
+}
+
+/* Subcarrier phase at sample 0 of a row, in cycles; sampling is 4 x fsc, so phase advances 1/4 cycle per
+ * sample.
+ * NTSC (SMPTE 170M): fsc = 227.5 fH, so every line starts at phase 0 or 1/2: count whole lines since a frame
+ *   boundary (field 1 = 263 lines, field 2 = 262) and take frac(L / 2). A 525-line frame is 119437.5 cycles
+ *   -> +1/2 per frame: the 4-field sequence that makes dot crawl, with the 0/180 deg pairs line to line.
+ *   Progressive 240p (262-line fields) is an integer number of cycles per field: the pattern stands still.
+ * PAL (ITU-R BT.470): fsc = 283.75 fH + 25 Hz -> -1/4 cycle per line (the 3/4 offset) plus 25/15625 cycle
+ *   per line; L is the line count since a frame boundary (fields of 312.5 lines; 312 for 288p). */
+float line_phase(float row, float fc, float interlaced, float pal)
+{
+	float fn = row_field(row, fc, interlaced);
+	float k = field_line(row, interlaced);
+	if (pal < 0.5) {
+		if (interlaced < 0.5)
+			return frac(0.5 * k);
+		float f4 = pmod(fn, 4.0);
+		float ln = 525.0 * floor(f4 * 0.5) + (fmod(f4, 2.0) > 0.5 ? 263.0 : 0.0) + k;
+		return frac(0.5 * ln);
+	}
+	float L = pal_line(row, fc, interlaced);
+	return frac(0.75 * L + 0.0016 * L);
+}
+
+/* VHS mistracking: noise bands at field-relative height yn. trk = (centre, half width, severity, -).
+ * Wrapped vertically; a second, weaker band trails half a picture behind once severity passes 0.5. */
+float track_band(float yn, float4 trk)
+{
+	if (trk.z <= 0.0)
+		return 0.0;
+	float d = abs(frac(yn - trk.x + 0.5) - 0.5);
+	float d2 = abs(frac(yn - trk.x) - 0.5);
+	float b = 1.0 - smoothstep(trk.y * 0.35, trk.y, d);
+	float b2 = (1.0 - smoothstep(trk.y * 0.2, trk.y * 0.6, d2)) * saturate(trk.z * 2.0 - 1.0) * 0.6;
+	return max(b, b2) * trk.z;
+}
